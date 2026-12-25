@@ -1,6 +1,8 @@
 const puppeteer = require('puppeteer');
 const fs = require('fs');
-const path = require('path');
+
+const PROFILE_URL = 'https://p.eagate.573.jp/game/sdvx/vii/playdata/profile/index.html';
+const REGISTER_URL = 'https://vaddict.b35.jp/regist_nabla.php';
 
 const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
 
@@ -25,19 +27,19 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
         await page.setCookie({
             name: 'M573SSID',
             value: M573SSID,
-            domain: '.573.jp', // More permissive domain
+            url: PROFILE_URL,
             path: '/',
+            secure: true,
         });
 
         // Navigate to SDVX Profile
         console.log("Navigating to SDVX Profile...");
-        await page.goto('https://p.eagate.573.jp/game/sdvx/vii/playdata/profile/index.html', {
-            waitUntil: 'domcontentloaded'
-        });
-
-        // Check for login redirect (if cookie is invalid)
-        if (page.url().includes('login')) {
-            throw new Error("Login failed. M573SSID cookie might be invalid or expired.");
+        const profileResponse = await page.goto(PROFILE_URL, { waitUntil: 'domcontentloaded' });
+        const profileUrl = new URL(page.url());
+        const expectedProfile = new URL(PROFILE_URL);
+        if (!profileResponse?.ok() || profileUrl.origin !== expectedProfile.origin ||
+            profileUrl.pathname !== expectedProfile.pathname) {
+            throw new Error('Could not open the SDVX profile. Check network access and M573SSID.');
         }
 
         // --- Check Last Play Date ---
@@ -73,7 +75,7 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
 
             if (lastPlayDate === storedLastPlayDate) {
                 console.log("Last Play Date matches. No new play data. Skipping update.");
-                process.exit(0);
+                return;
             }
         }
         
@@ -81,20 +83,13 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
 
         console.log("Injecting data collection script...");
 
-        // Start navigation wait BEFORE triggering the form submit inside evaluate
-        // However, the evaluate takes a long time (fetching data).
-        // So we just await evaluate, and the LAST step of evaluate is form.submit()
-        // form.submit() triggers navigation.
-
-        const navigationPromise = page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 180000 });
-
-        await page.evaluate(async () => {
-            // --- INJECTED LOGIC FROM regist_nabla.js (latest) ---
+        // The scheduled job runs the collection step directly, corresponding to
+        // confirming the official bookmarklet's score collection prompt.
+        const collectScores = () => page.evaluate(async (registerUrl) => {
             const BASE_URL = "https://p.eagate.573.jp/game/sdvx/vii/playdata/";
             const INDEX_PATH = "index.html";
             const PLAYER_PATH = "profile/index.html";
             const MUSIC_PATH = "musicdata/index.html";
-            const SEND_TO = "https://vaddict.b35.jp/regist_nabla.php";
 
             const data = {
                 profile: "",
@@ -107,7 +102,12 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
             const fetchHTML = async (url, referer_url) => {
                 const response = await fetch(url, { cache: "no-store", referrer: referer_url, credentials: "include" });
                 if (!response.ok) {
-                    throw new Error(`Network response was not ok: ${response.statusText}`);
+                    throw new Error(`SDVX returned HTTP ${response.status}.`);
+                }
+                const receivedUrl = new URL(response.url);
+                const requestedUrl = new URL(url);
+                if (receivedUrl.origin !== requestedUrl.origin || receivedUrl.pathname !== requestedUrl.pathname) {
+                    throw new Error('SDVX redirected the data request. Check M573SSID.');
                 }
                 return response.text();
             };
@@ -120,7 +120,7 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
             const createAndSubmitForm = (data) => {
                 const form = document.createElement('form');
                 form.method = 'POST';
-                form.action = SEND_TO;
+                form.action = registerUrl;
                 form.style.display = 'none';
 
                 for (const key in data) {
@@ -146,8 +146,9 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
                 console.log("Fetching Music Index...");
                 const music_index = await fetchHTML(BASE_URL + MUSIC_PATH, BASE_URL + PLAYER_PATH);
 
-                // Basic course check (mojibake string matches the raw decoded eagate response)
-                if (music_index.indexOf('縺薙�繧ｵ繝ｼ繝薙せ縺ｯe-amusement 繝吶�繧ｷ繝�け繧ｳ繝ｼ繧ｹ縺ｮ蜉�蜈･縺悟ｿ�ｦ√〒縺呻ｽ｡') != -1) {
+                const basicCourseWarning = /このサービスはe-amusement ベーシックコースの加入が必要です[｡。]/;
+                const garbledBasicCourseWarning = '縺薙�繧ｵ繝ｼ繝薙せ縺ｯe-amusement 繝吶�繧ｷ繝�け繧ｳ繝ｼ繧ｹ縺ｮ蜉�蜈･縺悟ｿ�ｦ√〒縺呻ｽ｡';
+                if (basicCourseWarning.test(music_index) || music_index.includes(garbledBasicCourseWarning)) {
                     throw new Error("Basic Course subscription required.");
                 }
 
@@ -181,68 +182,62 @@ const LAST_PLAY_DATE_FILE = 'last_play_date.txt';
                 // Propagate error to Puppeteer context if possible, or handle it
                 throw error;
             }
-        });
+        }, REGISTER_URL);
 
-        console.log("Data submitted, waiting for Vaddict response...");
-        await navigationPromise;
-
-        // Now we should be on vaddict.b35.jp
-        if (!page.url().includes('vaddict.b35.jp')) {
-            throw new Error(`Unexpected URL after submission: ${page.url()}`);
+        const [reviewResponse] = await Promise.all([
+            page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 180000 }),
+            collectScores()
+        ]);
+        const registerUrl = new URL(REGISTER_URL);
+        const reviewUrl = new URL(page.url());
+        if (!reviewResponse?.ok() || reviewUrl.origin !== registerUrl.origin ||
+            reviewUrl.pathname !== registerUrl.pathname || await page.$('main .error')) {
+            throw new Error('Vaddict rejected the submitted score data.');
         }
 
-        console.log("Landed on Vaddict. Looking for register button...");
-
-        // Find the register button.
-        console.log("Attempting to click register button...");
-        
-        const clicked = await page.evaluate(async () => {
-             // 1. Try User provided XPath: //*[@id="contents"]/div/form/input[3]
-            try {
-                const xpath = '//*[@id="contents"]/div/form/input[3]';
-                const result = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-                const button = result.singleNodeValue;
-                if (button) {
-                    button.click();
-                    return "XPath";
-                }
-            } catch (e) { console.error("XPath attempt failed", e); }
-
-            // 2. Fallback: Search for any button/input with "登録する"
-            const buttons = document.querySelectorAll('button, input[type="submit"], input[type="button"]');
-            for (const btn of buttons) {
-                if ((btn.value && btn.value.includes('登録する')) || 
-                    (btn.textContent && btn.textContent.includes('登録する'))) {
-                    btn.click();
-                    return "TextSearch";
-                }
-            }
-            return false;
+        const registerButton = await page.evaluateHandle(() => {
+            const buttons = document.querySelectorAll('form button, form input[type="submit"], form input[type="button"]');
+            return Array.from(buttons).find(button =>
+                !button.disabled && (button.value?.trim() === '登録する' ||
+                    button.textContent.trim() === '登録する')
+            ) ?? null;
         });
-
-        if (clicked) {
-            console.log(`Clicked 'Register' using strategy: ${clicked}. Update complete!`);
-            
-            // Update the stored Last Play Date only if update was successful
-            if (lastPlayDate) {
-                fs.writeFileSync(LAST_PLAY_DATE_FILE, lastPlayDate, 'utf8');
-                console.log(`Updated stored Last Play Date to: ${lastPlayDate}`);
-            }
-
-            await new Promise(r => setTimeout(r, 2000));
-        } else {
-            console.log("Could not find register button. Dumping page structure for debug...");
-            // Simple dump of body text to see what's on the page
-            const bodyText = await page.evaluate(() => document.body.innerText); 
-            console.log("Page Text Content (First 500 chars):", bodyText.substring(0, 500));
-            
-            throw new Error("Register button not found on Vaddict page.");
+        const button = registerButton.asElement();
+        if (!button) {
+            await registerButton.dispose();
+            throw new Error('The Vaddict registration page did not offer the 「登録する」 button.');
         }
 
+        const [resultResponse] = await Promise.all([
+            page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }),
+            button.click()
+        ]);
+        const registered = await page.evaluate((origin) => {
+            if (location.origin !== origin || document.querySelector('main .error')) {
+                return false;
+            }
+            const isUserPage = (url) => url.origin === origin &&
+                url.pathname === '/user.php' && /^SV-\d{4}-\d{4}$/.test(url.searchParams.get('player_id') ?? '');
+            return isUserPage(new URL(location.href)) ||
+                Array.from(document.querySelectorAll('main a[href]')).some(link => isUserPage(new URL(link.href)));
+        }, registerUrl.origin);
+
+        if (!resultResponse?.ok() || !registered) {
+            throw new Error('Vaddict did not confirm registration with a player page link.');
+        }
+
+        console.log('Vaddict registration confirmed.');
+        if (lastPlayDate) {
+            fs.writeFileSync(LAST_PLAY_DATE_FILE, lastPlayDate, 'utf8');
+            console.log(`Updated stored Last Play Date to: ${lastPlayDate}`);
+        }
     } catch (err) {
-        console.error("Fatal Error:", err);
-        process.exit(1);
+        console.error('Fatal Error:', err);
+        process.exitCode = 1;
     } finally {
         await browser.close();
     }
-})();
+})().catch(error => {
+    console.error('Could not run the updater:', error);
+    process.exitCode = 1;
+});
